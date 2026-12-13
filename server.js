@@ -2,6 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 
 const PORT = Number(process.env.PORT) || 3015;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -115,6 +116,72 @@ function sanitizeUserKey(raw) {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
 }
 
+const githubSyncState = {
+  syncing: false,
+  pending: false,
+  lastPushAt: null,
+  lastError: null,
+  pushCount: 0
+};
+let githubSyncTimer = null;
+
+function runGit(args) {
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd: ROOT_DIR, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
+
+async function flushGitHubSync() {
+  if (githubSyncState.syncing) {
+    githubSyncState.pending = true;
+    return;
+  }
+  githubSyncState.syncing = true;
+  githubSyncState.pending = false;
+  try {
+    await runGit(['add', 'data/users.json', 'data/events.jsonl']);
+    let hasStagedChanges = false;
+    try {
+      await runGit(['diff', '--cached', '--quiet']);
+    } catch {
+      hasStagedChanges = true;
+    }
+    if (hasStagedChanges) {
+      const db = readUsersDb();
+      const count = Object.keys(db.users).length;
+      await runGit(['commit', '-m', `chore: sync user data (${count} users)`]);
+      await runGit(['push', 'origin', 'main']);
+      githubSyncState.lastPushAt = new Date().toISOString();
+      githubSyncState.lastError = null;
+      githubSyncState.pushCount += 1;
+      console.log(`GitHub sync pushed (${count} users)`);
+    }
+  } catch (err) {
+    githubSyncState.lastError = (err.stderr || err.message || 'Git sync failed').toString().slice(0, 300);
+    console.error('GitHub sync error:', githubSyncState.lastError);
+  } finally {
+    githubSyncState.syncing = false;
+    if (githubSyncState.pending) {
+      scheduleGitHubSync(1500);
+    }
+  }
+}
+
+function scheduleGitHubSync(delayMs = 4000) {
+  clearTimeout(githubSyncTimer);
+  githubSyncTimer = setTimeout(() => {
+    flushGitHubSync();
+  }, delayMs);
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -149,7 +216,8 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       usersCount: Object.keys(db.users).length,
       uptimeSec: Math.round(process.uptime()),
-      serverTime: new Date().toISOString()
+      serverTime: new Date().toISOString(),
+      githubSync: githubSyncState
     });
     return;
   }
@@ -253,6 +321,8 @@ const server = http.createServer(async (req, res) => {
         location: updated.location,
         tier: updated.profile?.tier || 'free'
       });
+
+      scheduleGitHubSync();
 
       sendJson(res, 200, {
         ok: true,
