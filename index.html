@@ -1478,6 +1478,7 @@
       const raw = people.find(x => x.id === id);
       if (!raw) return;
       raw.state = 'out';
+      if (raw.isReal) sendServerSocialRequest(id);
       sendPayloadToBot('connection_request_sent', { target_id: id });
       renderAll();
       renderPeerProfileSheet();
@@ -2444,6 +2445,7 @@
 
       if (rawPerson.state === 'none' || (rawPerson.state === 'in' && !acceptRequests)) {
         rawPerson.state = 'out';
+        if (rawPerson.isReal) sendServerSocialRequest(id);
         sendPayloadToBot('connection_request_sent', { target_id: id });
       } else if (rawPerson.state === 'accepted') {
         activeDmId = id;
@@ -2457,6 +2459,7 @@
       const p = people.find(x => x.id === id);
       if (!p) return;
       p.state = ok ? 'accepted' : 'none';
+      if (p.isReal) sendServerSocialDecision(id, ok);
       spotlightId = id;
       if (ok) {
         activeDmId = id;
@@ -2470,7 +2473,9 @@
     }
 
     function blockPerson(id) {
+      const p = people.find(x => x.id === id);
       blocked.add(id);
+      if (p && p.isReal) sendServerBlock(id);
       dmMsgs = dmMsgs.filter(m => m.peerId !== id);
       if (spotlightId === id) {
         const next = getInRadiusPeople()[0];
@@ -2516,6 +2521,7 @@
         groupMsgs.push({ who: myMask, g: myGender, mine: true, text: txt });
         inp.value = '';
         renderChat();
+        sendServerMessage('group', null, txt);
         return;
       }
 
@@ -2526,6 +2532,7 @@
       inp.value = '';
       renderDmVSlide();
       renderChat();
+      if (peer.isReal) sendServerMessage('dm', peer.id, txt);
     }
 
     function makeSelfPulseIcon() {
@@ -3073,8 +3080,98 @@
       syncUserToServer('ui_state_change', 'renderAll');
     }
 
+    const demoPeople = people.map(x => ({ ...x, isReal: false }));
+    let lastRealtimeSig = '';
+
+    async function sendServerSocialRequest(toKey) {
+      try {
+        await fetch(`${getServerBaseUrl()}/api/social/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fromKey: getServerUserKey(), toKey })
+        });
+      } catch {}
+    }
+
+    async function sendServerSocialDecision(peerKey, accept) {
+      try {
+        await fetch(`${getServerBaseUrl()}/api/social/decide`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userKey: getServerUserKey(), peerKey, accept })
+        });
+      } catch {}
+    }
+
+    async function sendServerBlock(peerKey) {
+      try {
+        await fetch(`${getServerBaseUrl()}/api/social/block`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userKey: getServerUserKey(), peerKey })
+        });
+      } catch {}
+    }
+
+    async function sendServerMessage(type, toKey, text) {
+      try {
+        await fetch(`${getServerBaseUrl()}/api/messages/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fromKey: getServerUserKey(),
+            toKey,
+            type,
+            text,
+            who: myMask,
+            g: myGender
+          })
+        });
+      } catch {}
+    }
+
+    async function pollServerPeersAndMessages() {
+      const userKey = getServerUserKey();
+      try {
+        const [peersRes, msgsRes] = await Promise.all([
+          fetch(`${getServerBaseUrl()}/api/peers?userKey=${encodeURIComponent(userKey)}`),
+          fetch(`${getServerBaseUrl()}/api/messages?userKey=${encodeURIComponent(userKey)}`)
+        ]);
+        if (!peersRes.ok || !msgsRes.ok) return;
+        const peersData = await peersRes.json();
+        const msgsData = await msgsRes.json();
+        updateServerStatusPill(true);
+
+        const realPeers = Array.isArray(peersData.peers) ? peersData.peers : [];
+        const sig = JSON.stringify({ realPeers, group: msgsData.group, dm: msgsData.dm });
+        if (sig === lastRealtimeSig) return;
+        lastRealtimeSig = sig;
+
+        const preservedDemo = demoPeople.map(d => {
+          const cur = people.find(x => x.id === d.id);
+          return cur ? cur : { ...d };
+        });
+        people.splice(0, people.length, ...realPeers, ...preservedDemo);
+
+        if (Array.isArray(msgsData.group) && msgsData.group.length) {
+          groupMsgs.splice(0, groupMsgs.length, ...msgsData.group);
+        }
+        if (Array.isArray(msgsData.dm) && msgsData.dm.length) {
+          const localDemoDm = dmMsgs.filter(m => !realPeers.some(rp => rp.id === m.peerId));
+          dmMsgs.splice(0, dmMsgs.length, ...msgsData.dm, ...localDemoDm);
+        }
+
+        hydratingFromServer = true;
+        renderAll();
+        hydratingFromServer = false;
+      } catch {}
+    }
+
     renderAll();
-    hydrateUserFromServer();
+    hydrateUserFromServer().then(() => {
+      pollServerPeersAndMessages();
+      setInterval(pollServerPeersAndMessages, 3000);
+    });
   </script>
 </body>
 </html>

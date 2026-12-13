@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: map-miniapp
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: DISABLE_GITHUB_SYNC
+        value: "1"
